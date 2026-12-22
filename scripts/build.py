@@ -32,7 +32,6 @@ BASE = "https://auty.cz"
 ENV = os.environ.get("AUTY_ENV", "staging")
 GA4 = os.environ.get("GA4_ID", "G-Q7BG14P190")
 INDEXNOW_KEY = os.environ.get("INDEXNOW_KEY", "")
-FILE_LIMIT = 100_000
 HUB_JSON_ITEMS = 2000        # hub pages load only the most compared tyres; size/brand picks load their own small JSON
 # Content-Security-Policy: scripts only from us + GA4 (loaded after consent); 'unsafe-inline' is needed for Cloudflare's injected bot-detection snippet
 # and the speculationrules block; no user input exists on the site. Tested in headless Chrome incl. GA4 after consent (0 violations).
@@ -40,10 +39,16 @@ CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline' 'inline-speculatio
        "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self'; "
        "connect-src 'self' https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com https://*.g.doubleclick.net https://challenges.cloudflare.com; "
        "frame-src https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; upgrade-insecure-requests")
-MAX_PAGES = 30                # most pages per listing (24 tyres each); lowered automatically if the file budget needs it
-FILE_BUDGET = 95_000          # keep 5 % headroom under the Workers static-assets limit
+MAX_PAGES = 30                # most pages per listing (24 tyres each); lowered automatically to fit CAP_PAGINATION
+# Workers FREE plan (from 22. 12. 2026): 20 000 static files per version. Kenny: stay on Free, fewer products/categories.
+FILE_LIMIT = 20_000           # hard limit: the build fails above it, so the deploy step never uploads a rejected version
+FILE_BUDGET = int(os.environ.get("AUTY_FILE_BUDGET", "18500"))     # planning target (headroom for a week of catalogue growth)
+CAP_SIZE_SEASON = 900         # size x season landings (indexable ones only, 8+ tyres), biggest first
+CAP_BRAND_SIZE = 2000         # brand x size landings (indexable ones only, 6+ tyres), biggest first
+CAP_MODELS = 2000             # tread-pattern pages, most sizes first
+CAP_PAGINATION = 1200         # static /strana-N/ pages in all
 REDIRECT_DAYS = 365           # a product URL without a page is a redirect stub to its size listing this long (Kenny 22. 12. 2026)
-REDIRECT_CAP = int(os.environ.get("AUTY_REDIRECT_CAP", "20000"))   # ... and never more stubs than the FILE_BUDGET leaves free
+REDIRECT_CAP = int(os.environ.get("AUTY_REDIRECT_CAP", "500"))     # stubs (404-log + GSC slugs first); other gone URLs: 404.html sends them on
 E = R.E
 TODAY = date.today()
 TODAY_CZ = f"{TODAY.day}. {TODAY.month}. {TODAY.year}"
@@ -176,13 +181,24 @@ def main():
         used[b].add(s)
 
     # ---------------- page plan and file budget
+    # Workers Free (22. 12. 2026): 20 000 files per version. Kenny: stay on Free, build fewer products and landings.
+    # Only landings that would be indexable are built (size x season 8+, brand x size 6+), the biggest first, and
+    # URLs with Google impressions (data/keep-urls.txt) or 404 hits (data/gone-priority.txt) always win their slot.
+    keep = {l.strip() for l in (APP / "data/keep-urls.txt").read_text().splitlines() if l.startswith("/")} if (APP / "data/keep-urls.txt").exists() else set()
+    gone_prio = {l.strip() for l in (APP / "data/gone-priority.txt").read_text().splitlines() if l.strip() and not l.startswith("#")} \
+        if (APP / "data/gone-priority.txt").exists() else set()
     dim_pages = {d: ps for d, ps in by_dim.items() if len(ps) >= 2}
     dim_season = {(d, s): [p for p in ps if p["season"] == s] for d, ps in dim_pages.items() for s in ("summer", "winter", "all")}
-    dim_season = {k: v for k, v in dim_season.items() if len(v) >= 4}
+    dim_season = {k: v for k, v in dim_season.items() if len(v) >= 8 or f"/pneumatiky/{k[0]}/{T.SEASON_SLUG[k[1]]}/" in keep}
+    dim_season = dict(sorted(dim_season.items(), key=lambda kv: (f"/pneumatiky/{kv[0][0]}/{T.SEASON_SLUG[kv[0][1]]}/" not in keep, -len(kv[1])))[:CAP_SIZE_SEASON])
     brand_dim = defaultdict(list)
     for p in products:
         brand_dim[(p["bslug"], p["dim"])].append(p)
-    brand_dim = {k: v for k, v in brand_dim.items() if len(v) >= 4}
+    brand_dim = {k: v for k, v in brand_dim.items() if len(v) >= 6 or f"/brandstore/{k[0]}/{k[1]}/" in keep}
+    brand_dim = dict(sorted(brand_dim.items(), key=lambda kv: (f"/brandstore/{kv[0][0]}/{kv[0][1]}/" not in keep, -len(kv[1])))[:CAP_BRAND_SIZE])
+    # model (tread pattern) pages: the patterns with the most sizes and offers; the rest link to their brand page
+    murl = lambda mk: f"/brandstore/{mk.split(':')[0]}/{mstate[mk]}/"
+    built_models = set(sorted(by_model, key=lambda mk: (murl(mk) not in keep, -len(by_model[mk]), -sum(len(p["offers"]) for p in by_model[mk]), mk))[:CAP_MODELS])
     # categories from the content gap (8. 11. 2026): cheap tyres, brand × season, rim × season, run-flat / EV / off-road / clearance
     cheap_all = [p for p in products if p["vehicle"] in PASSENGER and 13 <= float(p["r"]) <= 22 and fresh_price(p) and fresh_price(p) == p["price"]]
     cheap = {s: [p for p in cheap_all if not s or p["season"] == s] for s in (None, "summer", "winter", "all")}
@@ -198,24 +214,30 @@ def main():
     rim_season = {k: v for k, v in rim_season.items() if len(v) >= 30}
     specials = {k: v for k, v in ((s, special_items(products, s)) for s in SPECIAL) if len(v) >= 30}
     cat_sizes = [len(v) for v in cheap.values()] + [len(v) for v in brand_season.values()] + [len(v) for v in rim_season.values()] + [len(v) for v in specials.values()]
-    fixed = len(cat_sizes) * 2 + len(wpages) * 2 + (len(dim_pages) * 2 + len(dim_season) + len(by_brand) * 2 + len(brand_dim) + len(by_model) + 200 + len(list((APP / "static").rglob("*"))))
-    # pagination (1 2 3 …): every listing gets static /strana-N/ pages, capped so product pages keep their budget
+    n_cars = len(json.load(open(APP / "data/cars.json"))["cars"])
+    n_articles = len(json.load(open(APP / "content/articles.json")))
+    fixed = len(cat_sizes) * 2 + len(wpages) * 2 + (len(dim_pages) * 2 + len(dim_season) + len(by_brand) * 2 + len(brand_dim) + len(built_models) + 200 + len(list((APP / "static").rglob("*"))))
+    fixed += n_cars * 2 + n_articles + 30            # car + make pages, articles, studies, sitemaps, go pages
+    # pagination (1 2 3 …): listings get static /strana-N/ pages, at most CAP_PAGINATION in all (filters page client-side)
     hub_sizes = [sum(1 for p in products if p["season"] == x) for x in ("summer", "winter", "all")] + \
                 [sum(1 for p in products if p["vehicle"] == x) for x in ("car", "suv", "van", "moto", "truck")]
     lists = [len(v) for v in dim_pages.values()] + [len(v) for v in dim_season.values()] + [len(v) for v in by_brand.values()] + \
             [len(v) for v in brand_dim.values()] + hub_sizes + cat_sizes + [len(v[2]) for v in wpages.values()]
     global MAX_PAGES
     extra = lambda m: sum(min(-(-n // R.PER_PAGE), m) - 1 for n in lists if n)
-    while MAX_PAGES > 3 and FILE_BUDGET - fixed - extra(MAX_PAGES) < len(products):
+    while MAX_PAGES > 1 and extra(MAX_PAGES) > CAP_PAGINATION:
         MAX_PAGES -= 1
-    fixed += extra(MAX_PAGES) + 300                  # + car pages
+    fixed += extra(MAX_PAGES)
     log(f"pagination: up to {MAX_PAGES} pages per listing, {extra(MAX_PAGES)} extra pages")
-    cap = FILE_BUDGET - fixed
-    ranked = sorted(products, key=lambda p: (-len(p["offers"]), p["slug"] not in old_slugs, p["vehicle"] not in ("car", "suv", "van"), p["price"]))
+    cap = FILE_BUDGET - fixed - REDIRECT_CAP          # product pages get what the listings leave, minus the redirect stubs
+    if cap < 1000:
+        sys.exit(f"file budget: only {cap} product pages left (fixed {fixed}) — lower the CAP_* constants")
+    ranked = sorted(products, key=lambda p: (p["slug"] not in gone_prio and f"/produkt/{p['slug']}/" not in keep, -len(p["offers"]),
+                                             p["slug"] not in old_slugs, p["vehicle"] not in ("car", "suv", "van"), p["price"]))
     for i, p in enumerate(ranked):
         p["page"] = i < cap
-    log(f"pages: {min(cap, len(products))} products (cap {cap}), {len(dim_pages)} sizes, {len(dim_season)} size×season, "
-        f"{len(by_brand)} brands, {len(brand_dim)} brand×size, {len(by_model)} models")
+    log(f"pages: {min(cap, len(products))} of {len(products)} products (cap {cap}, fixed {fixed}), {len(dim_pages)} sizes, {len(dim_season)} size×season, "
+        f"{len(by_brand)} brands, {len(brand_dim)} brand×size, {len(built_models)} of {len(by_model)} models")
 
     # ---------------- output
     if DIST.exists():
@@ -241,10 +263,12 @@ def main():
     brand_name = {b: ps[0]["brand"] for b, ps in by_brand.items()}
 
     def model_url(p):
-        return f"/brandstore/{p['bslug']}/{mstate[p['mkey']]}/"
+        """Tread-pattern page, or the brand page for patterns without one (file budget)."""
+        return f"/brandstore/{p['bslug']}/{mstate[p['mkey']]}/" if p["mkey"] in built_models else f"/brandstore/{p['bslug']}/"
 
+    S.built_models = built_models
     S.brand_season = set(brand_season)
-    S.model_links = {mk: (model_url(ps[0]), low(ps), len(ps)) for mk, ps in by_model.items()}
+    S.model_links = {mk: (model_url(ps[0]), low(ps), len(ps)) for mk, ps in by_model.items() if mk in built_models}
     S.wpages = set(wpages)
     S.dim_season = set(dim_season)
     S.brand_dim = set(brand_dim)
@@ -288,7 +312,8 @@ def main():
     for (b, d), ps in brand_dim.items():
         paged(out, S, f"/brandstore/{b}/{d}/", len(ps), lambda: brand_dim_page(S, b, d, ps, brand_name, model_url), "listings", index=len(ps) >= 6)
     for mk, ps in by_model.items():
-        out.page(model_url(ps[0]), model_page(S, ps, model_url, dim_pages), "listings")
+        if mk in built_models:
+            out.page(model_url(ps[0]), model_page(S, ps, model_url, dim_pages), "listings")
     out.page("/brandstore/", brands_index(S, by_brand, brand_name), "pages")
     out.page("/pneumatiky/", dims_index(S, dim_pages), "pages")
 
@@ -357,7 +382,7 @@ def main():
 
     # ---------------- search index
     search = [[f"Pneumatiky {brand_name[b]}", f"/brandstore/{b}/", "značka"] for b in sorted(by_brand, key=lambda b: -len(by_brand[b]))]
-    search += [[f"{ps[0]['brand']} {ps[0]['model']}", model_url(ps[0]), f"vzorek · {len(ps)} rozměrů"] for ps in sorted(by_model.values(), key=lambda x: -len(x))]
+    search += [[f"{ps[0]['brand']} {ps[0]['model']}", model_url(ps[0]), f"vzorek · {len(ps)} rozměrů"] for ps in sorted(by_model.values(), key=lambda x: -len(x)) if ps[0]["mkey"] in built_models]
     search = [[f"{c['name']} {c['years']}", c["url"], "auto · tovární rozměry"] for c in cars] + search
     cats = [["Levné pneumatiky", "/levne-pneumatiky/", "kategorie"], ["Výprodej pneumatik", "/vyprodej-pneumatik/", "kategorie"]]
     cats += [[SPECIAL[k][0], f"/{k}/", "kategorie"] for k in specials]
@@ -365,6 +390,10 @@ def main():
     cats += [[{"hub": "Alu kola", "steel": "Plechové disky"}.get(k) or ("Alu kola " + path.strip("/").split("/", 1)[1].replace("-", ",").replace("/", " ").upper().replace("X", "×")
              if k != "brand" else f"Alu kola {v[0]['brand']}"), path, "disky"] for path, (k, _, v) in wpages.items() if k in ("hub", "steel", "rim", "pcd", "brand")]
     search = cats + search
+    # 404.html forwards URLs dropped for the file budget (products, landings, deep pages) to the closest live listing
+    al = {"nokian-tyres": "nokian", "bf-goodrich": "bfgoodrich", "a-plus": "aplus"}
+    out.write("data/404.json", json.dumps({"d": sorted(dim_pages), "b": sorted(set(by_brand) | set(al), key=len, reverse=True), "a": al,
+                                           "bd": sorted(f"{b}/{d}" for b, d in brand_dim)}, separators=(",", ":")))
     out.write("data/tiers.json", json.dumps({brand_name[b]: R.tier(b) for b in by_brand}, ensure_ascii=False, separators=(",", ":")))
     out.write("data/search.json", json.dumps(search, ensure_ascii=False, separators=(",", ":")))
 
@@ -453,7 +482,11 @@ def redirect_stubs(out, state, products, dim_pages, brand_dim, by_brand, redirec
             moved.setdefault(slug, day)
     for slug in [k for k, d in moved.items() if k in paged or d < day - REDIRECT_DAYS]:
         moved.pop(slug)
-    first = set(prio)
+    kf = APP / "data/keep-urls.txt"           # product URLs with Google impressions: stub next
+    first = set(prio) | {u[9:-1] for u in (kf.read_text().split() if kf.exists() else []) if u.startswith("/produkt/") and u.endswith("/")}
+    for slug in first:
+        if slug not in paged:
+            moved.setdefault(slug, day)
     room = min(REDIRECT_CAP, FILE_BUDGET - out.files - 20)        # - 20: _headers etc. are written after the stubs
     brand_slugs = sorted(set(by_brand) | {"nokian-tyres", "general-tire", "bf-goodrich", "a-plus"}, key=len, reverse=True)
     alias = {"nokian-tyres": "nokian", "bf-goodrich": "bfgoodrich", "a-plus": "aplus"}
@@ -846,7 +879,7 @@ def brand_page(S, b, ps, by_model, brand_dim, mstate, model_url):
         body += '<ul class="pills" style="margin:0 0 14px">' + "".join(
             f'<li><a href="/brandstore/{b}/{T.SEASON_SLUG[x]}/">{R.SEASON_ICON[x]} {T.SEASON_CZ[x].capitalize()} pneumatiky {E(brand)} <small>{n}</small></a></li>' for x, n in bs) + "</ul>"
     body += "<h2 style=\"margin-top:0\">Vzorky</h2><ul class=\"pills\">" + "".join(
-        f'<li><a href="{model_url(x[0])}">{R.SEASON_ICON[x[0]["season"]]} {E(x[0]["model"])} <small>{len(x)}</small></a></li>' for x in ml[:80]) + "</ul>"
+        [f'<li><a href="{model_url(x[0])}">{R.SEASON_ICON[x[0]["season"]]} {E(x[0]["model"])} <small>{len(x)}</small></a></li>' for x in ml if x[0]["mkey"] in S.built_models][:80]) + "</ul>"
     dim_opts = [(d, dim_lbl(d), n, f"/brandstore/{b}/{d}/" if (b, d) in brand_dim else f"/pneumatiky/{d}/")
                 for d, n in Counter(p["dim"] for p in ps).most_common(150) if d in S.dim_set]
     body += "<h2>Všechny pneumatiky</h2>" + S.listing(ps, f"/data/b/{b}.json", show_brand=False, dims=dim_opts, lazy=len(ps) > 1500)
@@ -1194,7 +1227,7 @@ def brand_season_page(S, b, season, items, brand_name, model_url, dim_pages):
     lo = low(items)
     first = not getattr(S, "pg", None) or S.pg[1] == 1
     pills = ("<h2 style=\"margin-top:0\">Vzorky</h2><ul class=\"pills\">" + "".join(
-        f'<li><a href="{model_url(first_p[k])}">{E(first_p[k]["model"])} <small>{n}</small></a></li>' for k, n in models.most_common(40)) + "</ul>") if first else ""
+        [f'<li><a href="{model_url(first_p[k])}">{E(first_p[k]["model"])} <small>{n}</small></a></li>' for k, n in models.most_common() if k in S.built_models][:40]) + "</ul>") if first else ""
     info = BRAND_INFO.get(b)
     prof = (f'{E(brand)} je {({"p": "prémiová značka", "m": "značka střední třídy", "b": "levná značka"})[R.tier(b)]} ({info[0]}{", " + info[1] if info[1] else ""}). {info[2]} ') if info else ""
     dim_opts = [(d, dim_lbl(d), n, f"/brandstore/{b}/{d}/" if (b, d) in S.brand_dim else f"/pneumatiky/{d}/")

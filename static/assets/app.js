@@ -12,6 +12,27 @@
   function fold(s) { return s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, ""); }
   function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
 
+  /* ---------- 404: pages dropped for the Workers Free file limit (22. 12. 2026) -> the closest live listing ----------
+     /data/404.json = {d: sizes, b: brands, bd: "brand/size" landings, a: brand aliases}. Every hop is a shorter path. */
+  if (document.querySelector(".e404")) {
+    var path = location.pathname.toLowerCase();
+    getJSON("/data/404.json").then(function (ix) {
+      var D = {}, BD = {};
+      ix.d.forEach(function (x) { D[x] = 1; });
+      ix.bd.forEach(function (x) { BD[x] = 1; });
+      var brand = function (s) { for (var i = 0; i < ix.b.length; i++) { var b = ix.b[i]; if (s === b || s.indexOf(b + "-") === 0) return ix.a[b] || b; } return null; };
+      var hasB = function (b) { return ix.b.indexOf(b) >= 0; };
+      var to = null, m;
+      if ((m = path.match(/^(\/.+\/)strana-\d+\/?$/))) to = m[1];
+      else if ((m = path.match(/^\/produkt\/([a-z0-9-]+)\/?$/))) {
+        var dm = m[1].match(/-(\d{3})-(\d{2})-z?r-?(\d{2}(?:-5)?)c?-/), d = dm ? dm[1] + "-" + dm[2] + "-r" + dm[3] : null, b = brand(m[1]);
+        to = b && d && BD[b + "/" + d] ? "/brandstore/" + b + "/" + d + "/" : d && D[d] ? "/pneumatiky/" + d + "/" : b && hasB(b) ? "/brandstore/" + b + "/" : "/pneumatiky/";
+      } else if ((m = path.match(/^\/pneumatiky\/([a-z0-9-]+)\/[a-z]+\/?$/))) to = D[m[1]] ? "/pneumatiky/" + m[1] + "/" : "/pneumatiky/";
+      else if ((m = path.match(/^\/brandstore\/([a-z0-9-]+)\/[a-z0-9-]+\/?$/))) to = hasB(m[1]) ? "/brandstore/" + m[1] + "/" : "/brandstore/";
+      if (to && to !== path) location.replace(to);
+    }).catch(function () {});
+  }
+
   /* ---------- size in free text: 205/55 R16, 205 55 16, 205/55r16 ---------- */
   var DIM = /(\d{3})\s*[\/ -]?\s*(\d{2})\s*[ \/-]?\s*z?r?\s*(\d{2}(?:[.,]5)?)/i;
   function dimSlug(m) { return m[1] + "-" + m[2] + "-r" + m[3].replace(/[.,]/, "-"); }
@@ -316,6 +337,8 @@
       if (h) { h.checked = true; restored = true; }
     }
     if (restored) apply(true);
+    // listings have no static /strana-N/ pages since the Workers Free file limit: page 2+ comes from the JSON on click
+    else if (!$("#pager") && countEl && +countEl.textContent.replace(/\D/g, "") > PER) renderPager(Math.ceil(+countEl.textContent.replace(/\D/g, "") / PER));
     if (!list.dataset.lazy && "requestIdleCallback" in window) requestIdleCallback(function () { base(); });
   }
 
@@ -501,4 +524,5 @@ document.querySelectorAll(".wsearch").forEach(function (inp) {
     if (form.elements[k]) { form.elements[k].value = v; any = true; }
   });
   if (any) apply(true);
+  else if (!staticPager && countEl && +countEl.textContent.replace(/\D/g, "") > PER) renderPager(Math.ceil(+countEl.textContent.replace(/\D/g, "") / PER));
 })();

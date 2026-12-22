@@ -33,8 +33,13 @@ Safety nets in `fetch.py`: a failed feed or one that shrank below 50 % keeps its
 - `scripts/catalog.py` merges offers into products by EAN, then by identical tire attributes; one offer per shop (cheapest).
 - Old auty.cz `/produkt/<slug>/` URLs (`data/old-urls.txt`, from the WordPress sitemaps 2026-11-07) are given to the matching
   product, so ~14 k old URLs keep answering 200.
-- Workers static assets allow 100 000 files per version; `build.py` caps product pages at a 95 000-file budget and
-  prefers products with more offers, old URLs and car/SUV/van tires.
+- **Workers Free (since 22. 12. 2026): 20 000 files per version** — Kenny wants to stay on Free. `build.py` plans for
+  `FILE_BUDGET` 18 500 and fails above 20 000 (before the deploy step): all sizes and brands, the biggest indexable
+  size×season (≤ 900) and brand×size (≤ 2 000) landings, ≤ 2 000 tread-pattern pages, no static `/strana-N/` pages
+  (the pager pages client-side from the listing JSON), ≤ 500 redirect stubs, and product pages get the rest (~9 k),
+  preferring URLs with Google impressions (`data/keep-urls.txt`), 404-log slugs (`data/gone-priority.txt`), more
+  offers, old URLs and car/SUV/van tires. Any other dropped URL gets `404.html`, whose script sends it to the closest
+  listing via `/data/404.json` (brand×size → size → brand → /pneumatiky/).
 
 ## Pages
 
