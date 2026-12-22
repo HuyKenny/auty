@@ -34,3 +34,7 @@
 /page-sitemap.xml /sitemap_index.xml 301
 /category-sitemap.xml /sitemap_index.xml 301
 /auta-a-drony-proc-se-vase-pristi-auto-mozna-neobejde-bez-letajiciho-oka/ /blog/ 301
+# 404 map 22. 12. 2026 (reports/404-2026-12-22/map-auty.cz.json): ~160 old WordPress product sitemaps in one rule, two old car ads
+/product-sitemap* /sitemap_index.xml 301
+/ads/vitara/ /pneumatiky-podle-auta/suzuki-vitara-iv/ 301
+/ads/kuga/ /pneumatiky-podle-auta/ford-kuga-iii/ 301
