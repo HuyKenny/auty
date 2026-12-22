@@ -446,13 +446,19 @@ def redirect_stubs(out, state, products, dim_pages, brand_dim, by_brand, redirec
     for slug in state.get("slugs", {}).values():
         if slug not in paged:
             moved.setdefault(slug, day)
+    prio = APP / "data/gone-priority.txt"       # slugs seen in the 404 logs: they get a stub first, even if the state never had them
+    prio = [l.strip() for l in prio.read_text().splitlines() if l.strip() and not l.startswith("#")] if prio.exists() else []
+    for slug in prio:
+        if slug not in paged:
+            moved.setdefault(slug, day)
     for slug in [k for k, d in moved.items() if k in paged or d < day - REDIRECT_DAYS]:
         moved.pop(slug)
+    first = set(prio)
     room = min(REDIRECT_CAP, FILE_BUDGET - out.files - 20)        # - 20: _headers etc. are written after the stubs
     brand_slugs = sorted(set(by_brand) | {"nokian-tyres", "general-tire", "bf-goodrich", "a-plus"}, key=len, reverse=True)
     alias = {"nokian-tyres": "nokian", "bf-goodrich": "bfgoodrich", "a-plus": "aplus"}
     n = 0
-    for slug in sorted(moved, key=lambda k: (-moved[k], k)):
+    for slug in sorted(moved, key=lambda k: (k not in first, -moved[k], k)):
         if n >= room:
             break
         src = f"/produkt/{slug}/"
