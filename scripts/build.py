@@ -42,6 +42,8 @@ CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline' 'inline-speculatio
        "frame-src https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; upgrade-insecure-requests")
 MAX_PAGES = 30                # most pages per listing (24 tyres each); lowered automatically if the file budget needs it
 FILE_BUDGET = 95_000          # keep 5 % headroom under the Workers static-assets limit
+REDIRECT_DAYS = 365           # a product URL without a page is a redirect stub to its size listing this long (Kenny 22. 12. 2026)
+REDIRECT_CAP = int(os.environ.get("AUTY_REDIRECT_CAP", "20000"))   # ... and never more stubs than the FILE_BUDGET leaves free
 E = R.E
 TODAY = date.today()
 TODAY_CZ = f"{TODAY.day}. {TODAY.month}. {TODAY.year}"
@@ -399,7 +401,9 @@ def main():
         out.write("llms.txt", llms_txt(products, dim_pages, by_brand, brand_name, articles, shops, present))
     else:
         out.write("robots.txt", "User-agent: *\nDisallow: /\n")
-    out.write("_redirects", redirects_file(products, old_slugs, dim_pages, brand_dim))
+    redirects = redirects_file(products, old_slugs, dim_pages, brand_dim)
+    out.write("_redirects", redirects)
+    stubs = redirect_stubs(out, state, products, dim_pages, brand_dim, by_brand, {l.split()[0] for l in redirects.splitlines() if l.startswith("/")})
     out.write("_headers", "/go/*\n  X-Robots-Tag: noindex, nofollow\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/data/*\n  Cache-Control: public, max-age=3600\n  X-Robots-Tag: noindex\n"
               "/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n"
               "/img/*\n  Cache-Control: public, max-age=604800, stale-while-revalidate=2592000\n"
@@ -422,11 +426,55 @@ def main():
     C.save_state(state)
     (APP / "data/state/changed.txt").write_text("\n".join(out.changed))
     json.dump({"at": time.strftime("%Y-%m-%d %H:%M"), "env": ENV, "files": out.files, "products": len(products),
-               "product_pages": sum(1 for p in products if p["page"]), "changed": len(out.changed), "shops": sorted(present)},
+               "product_pages": sum(1 for p in products if p["page"]), "redirect_stubs": stubs, "changed": len(out.changed), "shops": sorted(present)},
               open(APP / "data/state/build-report.json", "w"), indent=1)
     if out.files > FILE_LIMIT:
         sys.exit(f"{out.files} files > Workers limit {FILE_LIMIT}")
     log(f"built {out.files} files, {len(out.changed)} changed URLs, in {time.time() - t0:.0f}s")
+
+
+def redirect_stubs(out, state, products, dim_pages, brand_dim, by_brand, redirected):
+    """Product URLs that have no page today (the tyre left the feeds, or fell under the file budget) -> a tiny redirect
+    page to the closest listing, instead of a 404: brand x size, else the size, else the brand, else /pneumatiky/ (never
+    home). The slug says brand and size (C.parse_old), so no product data has to be kept. state["moved"] = {slug: first
+    day without a page}, forgotten after REDIRECT_DAYS. Stubs only use what FILE_BUDGET leaves free after every real
+    page, newest first, at most REDIRECT_CAP; written with out.write, so not in sitemaps, listings, hashes or IndexNow.
+    Sources that _redirects already answers (old WordPress URLs) get no stub."""
+    day = TODAY.toordinal()
+    moved = state.setdefault("moved", {})
+    paged = {p["slug"] for p in products if p["page"]}
+    for slug in state.get("slugs", {}).values():
+        if slug not in paged:
+            moved.setdefault(slug, day)
+    for slug in [k for k, d in moved.items() if k in paged or d < day - REDIRECT_DAYS]:
+        moved.pop(slug)
+    room = min(REDIRECT_CAP, FILE_BUDGET - out.files - 20)        # - 20: _headers etc. are written after the stubs
+    brand_slugs = sorted(set(by_brand) | {"nokian-tyres", "general-tire", "bf-goodrich", "a-plus"}, key=len, reverse=True)
+    alias = {"nokian-tyres": "nokian", "bf-goodrich": "bfgoodrich", "a-plus": "aplus"}
+    n = 0
+    for slug in sorted(moved, key=lambda k: (-moved[k], k)):
+        if n >= room:
+            break
+        src = f"/produkt/{slug}/"
+        if src in redirected or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,200}", slug):
+            continue
+        o = C.parse_old(slug, brand_slugs)
+        b = alias.get(o["brand"], o["brand"]) if o else next((alias.get(x, x) for x in brand_slugs if slug.startswith(x + "-")), None)
+        d = T.dim_slug(o["w"], o["p"], o["r"]) if o else None
+        if (b, d) in brand_dim:
+            to, name = f"/brandstore/{b}/{d}/", f"{by_brand[b][0]['brand']} {dim_lbl(d)}"
+        elif d in dim_pages:
+            to, name = f"/pneumatiky/{d}/", f"Pneumatiky {dim_lbl(d)}"
+        elif b in by_brand:
+            to, name = f"/brandstore/{b}/", f"Pneumatiky {by_brand[b][0]['brand']}"
+        else:
+            to, name = "/pneumatiky/", "Všechny rozměry pneumatik"
+        out.write(src + "index.html", '<!doctype html><html lang="cs"><head><meta charset="utf-8"><title>Přesunuto | auty.cz</title>'
+                  f'<meta name="robots" content="noindex"><link rel="canonical" href="{BASE}{to}"><meta http-equiv="refresh" content="0;url={to}"></head>'
+                  f'<body><p>Tahle pneumatika už v nabídce není. Pokračujte na <a href="{to}">{E(name)}</a>.</p></body></html>')
+        n += 1
+    log(f"redirect stubs: {n} product URLs without a page -> closest listing ({len(moved)} known, room {room})")
+    return n
 
 
 REDIRECT_STATIC_MAX = 2000      # Workers static assets: 2 000 static + 100 dynamic rules, all free (no Worker runs)
